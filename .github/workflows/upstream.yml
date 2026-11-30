@@ -1,0 +1,52 @@
+name: Upstream Nix Compatibility
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 18:00 UTC (03:00 UTC+9)
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unstable:
+    name: Build and test against latest nixos-unstable
+    runs-on: warp-ubuntu-latest-x64-2x
+    steps:
+      - uses: WarpBuilds/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Nix evaluation
+        uses: WarpBuilds/cache@v2
+        with:
+          path: ~/.cache/nix
+          key: nix-upstream-eval-${{ github.run_id }}
+          restore-keys: nix-upstream-eval-
+
+      - name: Check default Nix on latest nixos-unstable
+        run: |
+          nix build --no-link -L \
+            --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable \
+            .#packages.x86_64-linux.default \
+            .#checks.x86_64-linux.unit \
+            .#checks.x86_64-linux.lint
+
+      - name: Check nixVersions.latest on latest nixos-unstable
+        run: |
+          nix build --no-link -L --impure --expr '
+            let
+              p = (builtins.getFlake "github:NixOS/nixpkgs/nixos-unstable").legacyPackages.x86_64-linux;
+            in p.callPackage (builtins.getEnv "GITHUB_WORKSPACE" + "/package.nix") {
+              nix = p.nixVersions.latest;
+            }
+          '

@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build, unit, and lint (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: warp-ubuntu-latest-x64-2x
+          - system: aarch64-linux
+            runner: warp-ubuntu-latest-arm64-2x
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: WarpBuilds/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Nix evaluation and built outputs
+        uses: WarpBuilds/cache@v2
+        with:
+          path: |
+            ~/.cache/nix
+            ${{ runner.temp }}/nix-cache
+          key: nix-${{ matrix.system }}-${{ hashFiles('flake.lock', 'src/**', 'test/unit.cc', 'meson.build', 'meson_options.txt', 'package.nix', 'flake.nix', '.clang-tidy') }}
+          restore-keys: |
+            nix-${{ matrix.system }}-${{ hashFiles('flake.lock') }}-
+            nix-${{ matrix.system }}-
+
+      - name: Build package, ASan/UBSan unit tests, and clang-tidy lint
+        run: |
+          cache="${{ runner.temp }}/nix-cache"
+          extra=()
+          if [ -f "$cache/nix-cache-info" ]; then
+            extra=(--extra-substituters "file://$cache?trusted=1")
+          fi
+          nix build --no-link -L "${extra[@]}" \
+            ".#packages.${{ matrix.system }}.default" \
+            ".#checks.${{ matrix.system }}.unit" \
+            ".#checks.${{ matrix.system }}.lint"
+          mkdir -p "$cache"
+          nix copy --no-check-sigs \
+            --to "file://$cache" \
+            ".#packages.${{ matrix.system }}.default" \
+            ".#checks.${{ matrix.system }}.unit" \
+            ".#checks.${{ matrix.system }}.lint"
+
+  vm-test:
+    name: NixOS 2-VM integration test (x86_64-linux)
+    runs-on: warp-ubuntu-latest-x64-4x;nested-virtualization.enabled=true
+    steps:
+      - uses: WarpBuilds/checkout@v7
+
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          enable_kvm: true
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Nix evaluation
+        uses: WarpBuilds/cache@v2
+        with:
+          path: ~/.cache/nix
+          key: nix-vm-eval-${{ hashFiles('flake.lock') }}
+          restore-keys: nix-vm-eval-
+
+      - name: Verify Nix >= 2.35 module assertion
+        run: |
+          out=$(nix eval --impure --expr '
+            let
+              f = builtins.getFlake ("path:" + builtins.getEnv "GITHUB_WORKSPACE");
+              sys = f.inputs.nixpkgs.lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  f.nixosModules.default
+                  ({ pkgs, ... }: {
+                    nix.gcs.enable = true;
+                    nix.package = pkgs.nixVersions.nix_2_34;
+                    fileSystems."/".device = "nodev";
+                    fileSystems."/".fsType = "ext4";
+                    boot.loader.grub.enable = false;
+                    system.stateVersion = "26.05";
+                  })
+                ];
+              };
+            in sys.config.system.build.toplevel.drvPath
+          ' 2>&1 || true)
+          echo "$out" | grep -F "nix-plugin-gcs requires Nix >= 2.35" || { echo "$out"; exit 1; }
+
+      - name: Run NixOS integration test
+        run: nix build --no-link -L .#checks.x86_64-linux.store

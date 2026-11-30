@@ -1,0 +1,120 @@
+name: Mutation Testing (Mull)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/helpers.hh
+      - test/unit.cc
+      - flake.lock
+      - .github/workflows/mull.yml
+  pull_request:
+    paths:
+      - src/helpers.hh
+      - test/unit.cc
+      - flake.lock
+      - .github/workflows/mull.yml
+  workflow_dispatch:
+    inputs:
+      mutators:
+        description: Mull mutator set
+        type: choice
+        default: cxx_default
+        options:
+          - cxx_default
+          - cxx_all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MULL_VERSION: 0.39.1
+  MULL_BASE_SHA256: 154b16f59a28abfcb7e4b8b8854fb935939b9a35a41672a5258528a96a6e6b03
+  MULL_LLVM22_SHA256: 4a6d012146d7a0b30860749a4c8dabd5aa2b98b05ff5ddec6f1c492f8a3e8c5c
+
+jobs:
+  mull:
+    name: Mull (${{ inputs.mutators || 'cxx_default' }})
+    runs-on: warp-ubuntu-latest-x64-2x
+    steps:
+      - uses: WarpBuilds/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Mull binaries and Nix evaluation
+        uses: WarpBuilds/cache@v2
+        with:
+          path: |
+            ~/.cache/nix
+            ~/.cache/mull-${{ env.MULL_VERSION }}
+          key: mull-${{ env.MULL_VERSION }}-llvm22-${{ hashFiles('flake.lock') }}
+          restore-keys: mull-${{ env.MULL_VERSION }}-llvm22-
+
+      - name: Download and verify Mull ${{ env.MULL_VERSION }}
+        run: |
+          dest="$HOME/.cache/mull-${MULL_VERSION}"
+          if [ -x "$dest/usr/bin/mull-runner" ] && [ -f "$dest/usr/lib/mull-ir-frontend-22" ]; then
+            echo "Using cached Mull ${MULL_VERSION}"
+            exit 0
+          fi
+          tmp=$(mktemp -d)
+          base="https://github.com/mull-project/mull/releases/download/${MULL_VERSION}"
+          curl -fsSL -o "$tmp/base.deb" "$base/Mull-${MULL_VERSION}-debian-amd64-13.deb"
+          curl -fsSL -o "$tmp/llvm22.deb" "$base/Mull-22-${MULL_VERSION}-LLVM-22.1.8-debian-amd64-13.deb"
+          echo "${MULL_BASE_SHA256}  $tmp/base.deb" | sha256sum -c -
+          echo "${MULL_LLVM22_SHA256}  $tmp/llvm22.deb" | sha256sum -c -
+          mkdir -p "$dest"
+          dpkg-deb -x "$tmp/base.deb" "$dest"
+          dpkg-deb -x "$tmp/llvm22.deb" "$dest"
+          rm -rf "$tmp"
+
+      - name: Run Mull mutation testing on src/helpers.hh
+        env:
+          MUTATORS: ${{ inputs.mutators || 'cxx_default' }}
+        run: |
+          work=$(mktemp -d)
+          cp -r "$HOME/.cache/mull-${MULL_VERSION}" "$work/mull"
+          cat > "$work/mull.yml" <<EOF
+          mutators:
+            - ${MUTATORS}
+          includePaths:
+            - ${GITHUB_WORKSPACE}/src/helpers.hh
+          excludePaths:
+            - /nix/store/
+          EOF
+
+          nix develop --impure --expr '
+            let
+              f = builtins.getFlake ("path:" + builtins.getEnv "GITHUB_WORKSPACE");
+              p = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
+              lp = p.llvmPackages_22;
+            in (p.mkShell.override { stdenv = lp.stdenv; }) {
+              nativeBuildInputs = [ p.pkg-config p.patchelf ];
+              buildInputs = [ p.nix lp.llvm.lib lp.libclang.lib ];
+              MULL_RPATH = "${lp.llvm.lib}/lib:${lp.libclang.lib}/lib:${p.glibc.out}/lib:${p.gcc.cc.lib}/lib";
+            }
+          ' --command bash -euo pipefail -c "
+            interp=\$(cat \"\$NIX_CC/nix-support/dynamic-linker\")
+            patchelf --set-interpreter \"\$interp\" --set-rpath \"\$MULL_RPATH\" \"$work/mull/usr/bin/mull-runner\"
+            patchelf --set-rpath \"\$MULL_RPATH\" \"$work/mull/usr/lib/mull-ir-frontend-22\"
+            flags=\$(pkg-config --cflags --libs nix-util nlohmann_json)
+            clang++ -std=c++23 -O1 -g -grecord-command-line \
+              -fpass-plugin=\"$work/mull/usr/lib/mull-ir-frontend-22\" \
+              -I\"$GITHUB_WORKSPACE/src\" \"$GITHUB_WORKSPACE/test/unit.cc\" \$flags \
+              -o \"$work/unit-mull\"
+            \"$work/unit-mull\"
+            cd \"$work\"
+            if [ \"\$MUTATORS\" = \"cxx_default\" ]; then
+              \"$work/mull/usr/bin/mull-runner\" --workers=\$(nproc) \"$work/unit-mull\"
+            else
+              \"$work/mull/usr/bin/mull-runner\" --workers=\$(nproc) \"$work/unit-mull\" || true
+            fi
+          "

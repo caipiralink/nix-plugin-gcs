@@ -64,7 +64,7 @@ in
       imports = [ module ];
 
       nix.gcs.enable = true;
-      nix.package = pkgs.nix;
+      nix.package = lib.mkDefault pkgs.nix;
       nix.settings = {
         substituters = lib.mkForce [ "gs://releases/cache" ];
         trusted-substituters = [

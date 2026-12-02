@@ -53,29 +53,31 @@ jobs:
             nix-${{ matrix.system }}-${{ matrix.nix }}-${{ hashFiles('flake.lock') }}-
             nix-${{ matrix.system }}-${{ matrix.nix }}-
 
-      - name: Build package, ASan/UBSan unit tests, and clang-tidy lint
+      - name: Configure local Nix cache
         run: |
           cache="${{ runner.temp }}/nix-cache"
-          extra=()
+          echo "NIX_CACHE=$cache" >> "$GITHUB_ENV"
           if [ -f "$cache/nix-cache-info" ]; then
-            extra=(--extra-substituters "file://$cache?trusted=1")
+            echo "extra-substituters = file://$cache?trusted=1" | sudo tee -a /etc/nix/nix.conf >/dev/null
+            sudo systemctl restart nix-daemon.service
           fi
-          expr="
-            let
-              f = builtins.getFlake (\"path:\" + builtins.getEnv \"GITHUB_WORKSPACE\");
-              p = f.inputs.nixpkgs.legacyPackages.${{ matrix.system }};
-              nixPkg = p.nixVersions.${{ matrix.nix }};
-            in [
-              (f.packages.${{ matrix.system }}.nix-plugin-gcs.override { nix = nixPkg; })
-              (f.checks.${{ matrix.system }}.unit.overrideAttrs (_: { buildInputs = [ nixPkg ]; }))
-              (f.checks.${{ matrix.system }}.lint.overrideAttrs (_: { buildInputs = [ nixPkg ]; }))
-            ]
-          "
-          nix build --no-link -L --impure "${extra[@]}" --expr "$expr"
-          mkdir -p "$cache"
-          nix copy --no-check-sigs --impure \
-            --to "file://$cache" \
-            --expr "$expr"
+
+      - name: Build package
+        run: nix build --no-link -L ".#packages.${{ matrix.system }}.${{ matrix.nix }}"
+
+      - name: Run ASan/UBSan unit tests
+        run: nix build --no-link -L ".#checks.${{ matrix.system }}.unit-${{ matrix.nix }}"
+
+      - name: Run clang-tidy lint
+        run: nix build --no-link -L ".#checks.${{ matrix.system }}.lint-${{ matrix.nix }}"
+
+      - name: Save local Nix cache
+        run: |
+          mkdir -p "$NIX_CACHE"
+          nix copy --no-check-sigs --to "file://$NIX_CACHE" \
+            ".#packages.${{ matrix.system }}.${{ matrix.nix }}" \
+            ".#checks.${{ matrix.system }}.unit-${{ matrix.nix }}" \
+            ".#checks.${{ matrix.system }}.lint-${{ matrix.nix }}"
 
   vm-test:
     name: NixOS 2-VM integration test (x86_64-linux, ${{ matrix.nix }})
@@ -137,13 +139,4 @@ jobs:
           echo "$out" | grep -F "nix-plugin-gcs requires Nix >= 2.35" || { echo "$out"; exit 1; }
 
       - name: Run NixOS integration test
-        run: |
-          nix build --no-link -L --impure --expr '
-            let
-              f = builtins.getFlake ("path:" + builtins.getEnv "GITHUB_WORKSPACE");
-              p = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
-            in p.testers.runNixOSTest {
-              imports = [ (import (f + "/test/store.nix") { module = f.nixosModules.default; }) ];
-              nodes.machine.nix.package = p.lib.mkForce p.nixVersions.${{ matrix.nix }};
-            }
-          '
+        run: nix build --no-link -L ".#checks.x86_64-linux.store-${{ matrix.nix }}"
